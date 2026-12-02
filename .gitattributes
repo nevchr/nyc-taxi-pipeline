@@ -1,0 +1,2 @@
+# Preserve the official CSV checksum and recognize its CRLF record endings.
+reference/taxi_zone_lookup.csv -text whitespace=trailing-space,space-before-tab,cr-at-eol
