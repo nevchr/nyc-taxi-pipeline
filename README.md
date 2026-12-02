@@ -1,40 +1,75 @@
-# NYC yellow taxi hourly pickups
+# NYC Taxi Pipeline
 
-A local DuckDB warehouse for January–March 2024. Its main table, `hourly_pickup_zone`, has one row per **observed pickup hour and pickup taxi zone**, with trip counts, fare sums, fare observation counts and quality flags. The three official Parquet files contain **9,554,778 records**. The published table accounts for **9,554,542 accepted trips** in **240,900 hourly zone rows**. The other **236 records** can be traced to their positions in the raw files.
+**9,554,542 accepted trips across January–March 2024**, summarized into 240,900 hourly pickup-zone rows. The pipeline reconciles all 9,554,778 source records, including 236 rejected rows that can be traced back to the original Parquet files.
 
-## Run it
+**NYC TLC monthly Parquet → validation → DuckDB → hourly pickup-zone analytics**
 
-Use Python 3.11 or later and run commands from the repository root. Verification used Python 3.13.14, DuckDB 1.4.4 and pytest 9.0.2 on Windows. The first uncached load downloads the requested Parquet file. The three files occupy 160.4 MB in total.
+One row of `hourly_pickup_zone` represents all accepted trips that started in one taxi zone during one observed New York clock hour. For example, this query ranks pickup zones at 8 a.m. on February 1 by trip count.
+
+```sql
+SELECT pickup_hour, pickup_zone_id, trip_count, fare_sum_usd
+FROM hourly_pickup_zone
+WHERE pickup_hour = TIMESTAMP '2024-02-01 08:00:00'
+ORDER BY trip_count DESC, pickup_zone_id
+LIMIT 3;
+```
+
+| Pickup hour | Pickup zone ID | Trips | Metered fares (USD) |
+| --- | ---: | ---: | ---: |
+| 2024-02-01 08:00 | 236 | 403 | 5,536.17 |
+| 2024-02-01 08:00 | 237 | 262 | 3,192.55 |
+| 2024-02-01 08:00 | 186 | 255 | 3,392.12 |
+
+The reject index stores the source month, zero-based Parquet row position and first failing rule. For example, row 248 of February's file was rejected as `pickup_outside_month`. Its pickup timestamp was January 31 at 23:59:53. The source filename and checksum in the load audit identify the exact bytes behind that decision.
+
+## Quick start with tiny fixtures
+
+Use Python 3.11 or later and run commands from the repository root. The pinned dependencies include DuckDB and pytest. Internet access is needed for the initial installation. The fixtures generate their own three Parquet files and zone lookup in a temporary directory.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
+.\.venv\Scripts\python -m pytest -q -s tests/test_pipeline.py::test_three_month_demo
 .\.venv\Scripts\python -m pytest -q
+```
+
+On macOS or Linux, create the environment with `python3 -m venv .venv` and use `.venv/bin/python` in the remaining commands. The first test runs the same demo as the real warehouse and prints its checks. Each fixture month starts with 11 records, accepts 5 and rejects 6. February still has 5 trips after each replacement. The last command runs the full offline suite, including a corrected February fixture that changes the count from 5 to 6 and a simulated failure after replacement writes.
+
+## Reproduce the full-data demo
+
+The first uncached run downloads 160.4 MB of official TLC Parquet. Use the same environment to build the warehouse and query it.
+
+```powershell
 .\.venv\Scripts\python -m taxi demo
 .\.venv\Scripts\python -m taxi query --file examples/busiest_zones.sql
 .\.venv\Scripts\python -m taxi query --file examples/hour_of_day.sql
 ```
 
-On macOS or Linux, create the environment with `python3 -m venv .venv` and use `.venv/bin/python` in place of `.\.venv\Scripts\python` in the remaining commands.
+The demo ingests January, February and March, ingests February **a second time**, then **rebuilds only February** from its cached file. It compares all three months after each replacement. This is the verification output from the real files.
 
-These commands load February, rebuild it from the cache and query the published trip counts.
+```text
+ingest verified for 2024-02. Trips 3,007,504 -> 3,007,504. All content hashes match. Other months retain their publication IDs.
+rebuild verified for 2024-02. Trips 3,007,504 -> 3,007,504. All content hashes match. Other months retain their publication IDs.
+```
+
+For an individual month, `ingest` fetches a missing raw file and `rebuild` requires the verified local copy. These commands repeat the February steps manually against an existing three-month warehouse.
 
 ```powershell
+.\.venv\Scripts\python -m taxi ingest 2024-02
 .\.venv\Scripts\python -m taxi ingest 2024-02
 .\.venv\Scripts\python -m taxi rebuild 2024-02
 .\.venv\Scripts\python -m taxi query --sql "SELECT source_month, sum(trip_count) AS trips FROM hourly_pickup_zone GROUP BY source_month ORDER BY source_month"
 ```
 
-`ingest` downloads a missing raw file, verifies it and computes the full month. `rebuild` performs the same transformation entirely offline and requires the cached file. Both commands replace only the requested publication. `query` opens the database read-only and displays up to 40 rows. Use `ORDER BY` and `LIMIT` to select a sample.
+## Sources and publication
 
-## Sources and data flow
+1. **Pin and cache.** The [source manifest](sources.json) identifies each file by URL, filename and SHA-256. Downloads take their final name in `data/raw/` only after verification. Cached files and the bundled lookup are checked on every load.
+2. **Validate and aggregate.** DuckDB checks input types, timestamps and both zone joins. It classifies each row, groups accepted trips by hour and pickup zone, then checks row counts against the Parquet footer and checks hourly fare observations and sums against the accepted rows. [Classification SQL](taxi/sql/classify.sql) · [Aggregation SQL](taxi/sql/aggregate.sql)
+3. **Publish atomically.** The loader replaces one month's hourly rows, reject index and publication pointer in a single transaction. If a replacement fails validation or a write fails partway through, the previous publication remains queryable. A separate audit update records the failure, error and any measured counts. [Loader](taxi/pipeline.py)
 
-1. [sources.json](sources.json) pins a URL, filename and SHA-256 for each monthly file and the zone CSV. The repository includes the [265-row zone lookup](reference/taxi_zone_lookup.csv). All four inputs come from the [NYC Taxi and Limousine Commission trip records catalog](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page).
-2. Python writes a download to a temporary file in `data/raw/`. Only a matching checksum allows the file to take its final name. Each load also verifies cached bytes and the bundled CSV. A checksum mismatch stops the run and preserves the existing files. To repair a damaged cache entry, move that file aside and run `ingest` again.
-3. DuckDB validates the lookup, checks the Parquet schema, joins both trip endpoints against the lookup and assigns each source row one outcome. SQL groups accepted rows by pickup hour and zone. The raw Parquet stays intact. [Row classification](taxi/sql/classify.sql) · [Hourly aggregation](taxi/sql/aggregate.sql)
-4. Before publication, the loader checks that accepted plus rejected equals the file footer's independent row count, at least one trip is accepted, and hourly trip counts, fare observations and dollar sums reconcile to the accepted rows. It then replaces the target month's hourly rows, reject index and publication pointer inside one transaction. The success audit commits with them. An error rolls the transaction back and records a failed attempt separately.
+The raw files, local warehouse (`data/taxi.duckdb`) and generated demo output stay under the ignored `data/` directory. To choose a different location, put `--data-dir PATH` **before** the subcommand and use the same path for queries.
 
-The database lives at `data/taxi.duckdb`. Git ignores the data directory, database files, Parquet and the virtual environment. Use the global option before the subcommand to choose another directory, for example `python -m taxi --data-dir D:\taxi-data demo`. Use the same directory for later queries. For a checkout in a synced folder, this option can place the database and raw files outside that folder.
+**Attribution.** The New York City Taxi and Limousine Commission publishes the yellow taxi trip files and the [265-row zone lookup](reference/taxi_zone_lookup.csv). The repository preserves the lookup's original bytes. NYC Open Data identifies TLC as the source of the taxi zones and permits unrestricted use of its open data. [TLC trip records and lookup](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) · [NYC Taxi Zones](https://data.cityofnewyork.us/d/8meu-9t5y) · [NYC Open Data reuse FAQ](https://www.nyc.gov/opendata/get-started/FAQs)
 
 ## Warehouse schema
 
@@ -95,7 +130,7 @@ February had **3,007,504** trips on the initial load, repeat ingest and offline 
 
 Both example queries ran on the published database. [Busiest zones](examples/busiest_zones.sql) returned Midtown Center first with 453,819 pickups and a $15.55 mean metered fare. [Manhattan by hour of day](examples/hour_of_day.sql) returned 24 clock hours. The busiest was 18:00 with 631,020 pickups across the three months.
 
-**11 pytest cases passed.** The offline suite uses tiny Parquet files and a local CSV in temporary directories. It covers repeat ingestion, identical rides, decimal sums and empty fare samples, reject precedence, a cross-month drop-off, invalid schemas, all-rejected input, a broken download, duplicate lookup keys, an offline cache miss and a changed February source. An injected exception after replacement writes checks that both data and publication identity roll back.
+**12 pytest cases passed.** The offline suite uses tiny Parquet files and a local CSV in temporary directories. It covers repeat ingestion, identical rides, decimal sums and empty fare samples, reject precedence, a cross-month drop-off, invalid schemas, all-rejected input, a broken download, duplicate lookup keys, an offline cache miss and a changed February source. An injected exception after replacement writes checks that both data and publication identity roll back.
 
 ## Interpretation and operating limits
 

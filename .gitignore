@@ -6,3 +6,7 @@ data/
 *.duckdb
 *.duckdb.*
 *.part
+*.log
+.env
+.env.*
+!.env.example

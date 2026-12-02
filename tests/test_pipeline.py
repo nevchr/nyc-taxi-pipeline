@@ -7,7 +7,7 @@ import duckdb
 import pytest
 
 from taxi import pipeline
-from taxi.demo import snapshot
+from taxi.demo import run_demo, snapshot
 from taxi.sources import LoadError
 
 MONTHS = ["2024-01", "2024-02", "2024-03"]
@@ -64,6 +64,13 @@ def project(tmp_path):
 def query(project, sql):
     with duckdb.connect(str(project[0] / pipeline.DB_NAME), read_only=True) as db:
         return db.execute(sql).fetchall()
+
+
+def test_three_month_demo(project):
+    run_demo(*project)
+    totals = query(project, """SELECT source_month, sum(trip_count) FROM hourly_pickup_zone
+                               GROUP BY source_month ORDER BY source_month""")
+    assert totals == [(month, 5) for month in MONTHS]
 
 
 def test_reingest_counts_quality_money_and_source_positions(project):
